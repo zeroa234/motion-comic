@@ -96,13 +96,26 @@ def validate_timeline(data: Any) -> tuple[list[str], list[str]]:
     if not isinstance(data, list) or not data:
         return ["timeline.json must be a non-empty JSON array"], warnings
 
+    def _num(x: Any) -> bool:
+        return isinstance(x, (int, float)) and not isinstance(x, bool)
+
     seen_voices: set[str] = set()
+    prev_t: float | None = None
+    spans: list[tuple[float, float, str, str, int]] = []  # (start, end, voice, key, index)
     for i, ev in enumerate(data):
         if not isinstance(ev, dict):
             errors.append(f"event[{i}]: must be an object")
             continue
-        if "t" not in ev or not isinstance(ev["t"], (int, float)):
+        t = ev.get("t")
+        if not _num(t):
             errors.append(f"event[{i}]: missing numeric 't'")
+            t = None
+        elif t < 0:
+            errors.append(f"event[{i}]: 't' must be >= 0 (got {t})")
+        if t is not None:
+            if prev_t is not None and t < prev_t:
+                warnings.append(f"event[{i}]: 't'={t} is earlier than previous event ({prev_t}); timeline should be sorted by 't'")
+            prev_t = t if prev_t is None else max(prev_t, t)
         has_voice = bool(ev.get("voice")) and ev.get("line") is not None
         has_sfx = bool(ev.get("sfx"))
         if not has_voice and not has_sfx:
@@ -110,15 +123,34 @@ def validate_timeline(data: Any) -> tuple[list[str], list[str]]:
         if has_voice:
             key = f"{ev['voice']}@{ev['line']}"
             if key in seen_voices:
-                warnings.append(f"event[{i}]: duplicate voice anchor {key!r}")
+                errors.append(f"event[{i}]: duplicate voice anchor {key!r} (anchors must be unique)")
             seen_voices.add(key)
             sp = ev.get("speech")
             if sp is None:
                 warnings.append(f"event[{i}] ({key}): missing 'speech' [onset, end]; cue_sync will fall back to 't'")
-            elif not (isinstance(sp, list) and len(sp) == 2 and sp[1] >= sp[0]):
+            elif not (isinstance(sp, list) and len(sp) == 2 and all(_num(v) for v in sp) and 0 <= sp[0] <= sp[1]):
                 errors.append(f"event[{i}] ({key}): invalid 'speech' interval {sp!r}")
-        if has_sfx and ev.get("under") and float(ev.get("dur", 0.0)) <= 0:
+            else:
+                if t is not None and sp[0] < t:
+                    errors.append(f"event[{i}] ({key}): speech onset {sp[0]} is before cue 't'={t}")
+                spans.append((float(sp[0]), float(sp[1]), str(ev["voice"]), key, i))
+        if has_sfx and "dur" in ev:
+            d = ev["dur"]
+            if not _num(d) or d <= 0:
+                errors.append(f"event[{i}] (sfx:{ev['sfx']}): 'dur' must be a positive number (got {d!r})")
+        elif has_sfx and ev.get("under"):
             errors.append(f"event[{i}] (sfx:{ev['sfx']}): 'under' SFX must specify positive 'dur'")
+
+    # Speech overlap: same voice can't talk over itself (error); different voices may cross-talk (warning).
+    spans.sort()
+    for a in range(len(spans)):
+        for b in range(a + 1, len(spans)):
+            s0, e0, v0, k0, _ = spans[a]
+            s1, e1, v1, k1, i1 = spans[b]
+            if s1 >= e0:
+                break
+            msg = f"event[{i1}] ({k1}): speech [{s1}, {e1}] overlaps {k0} [{s0}, {e0}]"
+            (errors if v0 == v1 else warnings).append(msg if v0 != v1 else msg + " (same voice)")
     return errors, warnings
 
 
@@ -311,13 +343,28 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--extra-renderers", default="", help="Comma-separated extra renderer names registered by your L2 adapter")
     args = ap.parse_args(argv)
 
-    data = json.loads(args.path.read_text(encoding="utf-8"))
+    def _load(p: Path) -> Any:
+        try:
+            return json.loads(p.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            raise SystemExit(_fail(f"file not found: {p}"))
+        except UnicodeDecodeError as e:
+            raise SystemExit(_fail(f"{p}: not UTF-8 text ({e.reason})"))
+        except json.JSONDecodeError as e:
+            raise SystemExit(_fail(f"{p}: invalid JSON at line {e.lineno} col {e.colno}: {e.msg}"))
+
+    def _fail(msg: str) -> int:
+        print(f"[ERROR] {msg}", file=sys.stderr)
+        print(f"[FAIL] {args.kind} validation failed (1 errors, 0 warnings)", file=sys.stderr)
+        return 1
+
+    data = _load(args.path)
     if args.kind == "timeline":
         errors, warnings = validate_timeline(data)
     elif args.kind == "manifest":
         errors, warnings = validate_manifest(data, manifest_dir=args.path.parent if args.check_files else None)
     elif args.kind == "page-map":
-        tl = json.loads(args.timeline.read_text(encoding="utf-8")) if args.timeline else None
+        tl = _load(args.timeline) if args.timeline else None
         errors, warnings = validate_page_map(data, timeline=tl)
     elif args.kind == "story":
         extra = {s.strip() for s in args.extra_renderers.split(",") if s.strip()}
